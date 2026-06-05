@@ -749,7 +749,8 @@ void fileout_calib_result()
 {
     fout_result.setf(ios::fixed);
     fout_result << "Rotation calibration mode          = " << rotation_calib_mode << endl;
-    fout_result << "Estimate translation in init       = " << (estimate_T_LI_init ? "true" : "false") << endl;
+    fout_result << "Estimate translation in init       = "
+                << ((estimate_T_LI_init && rotation_calib_mode != "yaw_circular") ? "true" : "false") << endl;
     fout_result << "Online refine extrinsic            = " << (online_refine_extrinsic ? "true" : "false") << endl;
     if (rotation_calib_mode != "full") {
         fout_result << "Fixed RPY seed LiDAR to IMU (deg)  = "
@@ -914,6 +915,14 @@ public:
         if (Trans_LI_cov.size() != 3) Trans_LI_cov = vector<double>(3, 0.0001);
         if (fixed_R_LI_rpy_deg.size() != 3) fixed_R_LI_rpy_deg = vector<double>(3, 0.0);
         if (fixed_T_LI.size() != 3) fixed_T_LI = vector<double>(3, 0.0);
+        if (rotation_calib_mode != "full" &&
+            rotation_calib_mode != "fixed_rp" &&
+            rotation_calib_mode != "yaw_circular")
+        {
+            cout << "[WARN] Unknown rotation_calib_mode: " << rotation_calib_mode
+                 << ". Fallback to full." << endl;
+            rotation_calib_mode = "full";
+        }
         V3D fixed_R_LI_rpy_rad(deg2rad(fixed_R_LI_rpy_deg[0]),
                                deg2rad(fixed_R_LI_rpy_deg[1]),
                                deg2rad(fixed_R_LI_rpy_deg[2]));
@@ -1209,11 +1218,11 @@ void LaserMappingNode::timer_callback()
                         H_R_LI.setZero();
                         H_T_LI.setZero();
                     } else {
-                        if (lock_online_roll_pitch || rotation_calib_mode == "fixed_rp") {
+                        if (lock_online_roll_pitch || rotation_calib_mode == "fixed_rp" || rotation_calib_mode == "yaw_circular") {
                             H_R_LI(0) = 0.0;
                             H_R_LI(1) = 0.0;
                         }
-                        if (lock_online_translation || !estimate_T_LI_init) {
+                        if (lock_online_translation || !estimate_T_LI_init || rotation_calib_mode == "yaw_circular") {
                             H_T_LI.setZero();
                         }
                     }
@@ -1243,17 +1252,30 @@ void LaserMappingNode::timer_callback()
             K = K_1.block<DIM_STATE, 12>(0, 0) * Hsub_T_R_inv;
             auto vec = state_propagat - state;
             solution = K * meas_vec + vec - K * Hsub * vec.block<12, 1>(0, 0);
+            if (imu_en && !online_refine_extrinsic)
+            {
+                solution.block<6, 1>(6, 0).setZero();
+            }
+            else if (imu_en && (lock_online_roll_pitch || rotation_calib_mode == "fixed_rp" || rotation_calib_mode == "yaw_circular"))
+            {
+                solution(6, 0) = 0.0;
+                solution(7, 0) = 0.0;
+            }
+            if (imu_en && (lock_online_translation || !estimate_T_LI_init || rotation_calib_mode == "yaw_circular"))
+            {
+                solution.block<3, 1>(9, 0).setZero();
+            }
 
             // state update
             state += solution;
-            if (imu_en && rotation_calib_mode == "fixed_rp")
+            if (imu_en && (rotation_calib_mode == "fixed_rp" || rotation_calib_mode == "yaw_circular"))
             {
                 V3D cur_ext_rpy = RotMtoEuler(state.offset_R_L_I);
                 state.offset_R_L_I = RPYtoRot(deg2rad(fixed_R_LI_rpy_deg[0]),
                                               deg2rad(fixed_R_LI_rpy_deg[1]),
                                               cur_ext_rpy(2));
             }
-            if (imu_en && !estimate_T_LI_init)
+            if (imu_en && (!estimate_T_LI_init || rotation_calib_mode == "yaw_circular"))
             {
                 state.offset_T_L_I = V3D(VEC_FROM_ARRAY(fixed_T_LI));
             }
@@ -1351,7 +1373,7 @@ void LaserMappingNode::timer_callback()
                     << state.gravity.transpose() << " " << total_distance << endl;
 
         // Broadcast every second
-        if (imu_en && frame_num % orig_odom_freq * cut_frame_num == 0 && !online_calib_finish)
+        if (imu_en && frame_num % (orig_odom_freq * cut_frame_num) == 0 && !online_calib_finish)
         {
             double online_calib_completeness = lidar_end_time - online_calib_starts_time;
             online_calib_completeness =
