@@ -1,0 +1,19 @@
+# ROS2 编译缓存与工作空间目录 (预防万一)
+build/
+install/
+log/
+*.o
+*.so
+*.pyc
+__pycache__/
+
+# VS Code 配置目录 (可选，如果你不想上传个人编辑器配置)
+.vscode/
+
+# 传感器测试数据与大文件 (GitHub限制单文件100M)
+*.bag
+*.db3
+*.pcd
+*.ply
+*.csv
+*.txt

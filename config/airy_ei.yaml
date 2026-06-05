@@ -18,6 +18,15 @@ laser_mapping:
         data_accum_length: 500.0
         Rot_LI_cov: [ 0.00005, 0.00005, 0.00005 ]
         Trans_LI_cov: [ 0.0001, 0.0001, 0.0001 ]
+        # full: original LI-Init; fixed_rp: estimate yaw with fixed LiDAR-to-IMU roll/pitch.
+        rotation_calib_mode: "full"
+        fixed_R_LI_rpy_deg: [ 0.0, 0.0, 0.0 ]
+        yaw_initial_deg: 0.0
+        estimate_T_LI: true
+        fixed_T_LI: [ 0.0, 0.0, 0.0 ]
+        online_refine_extrinsic: true
+        lock_online_roll_pitch: false
+        lock_online_translation: false
 
     mapping:
         filter_size_surf: 0.15

@@ -2,8 +2,9 @@ laser_mapping:
   ros__parameters:
     common:
         lid_topic:  "/livox/lidar"
-    #    imu_topic:  "/livox/imu/async"
-        imu_topic:  "/wit/imu"
+        #imu_topic:  "/livox/imu/async"
+        imu_topic:  "/livox/imu"
+        #imu_topic:  "/wit/imu"
 
     preprocess:
         lidar_type: 1               # Livox series LiDAR
@@ -14,9 +15,9 @@ laser_mapping:
     initialization:
         cut_frame_num: 5             # must be positive integer, 1 means do not cut frame
         orig_odom_freq: 10           # original Lidar frequency
-        mean_acc_norm: 9.805             # 1 for livox built-in IMU
-        online_refine_time: 20.0     # seconds
-        data_accum_length: 400
+        mean_acc_norm: 1.0             # 1 for livox built-in IMU
+        online_refine_time: 15.0     # seconds
+        data_accum_length: 400.0 
         Rot_LI_cov: [ 0.00005, 0.00005, 0.00005 ]
         Trans_LI_cov: [ 0.00001, 0.00001, 0.00001 ]
 

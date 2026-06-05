@@ -26,6 +26,30 @@ typedef Vector3d V3D;
 typedef Matrix3d M3D;
 const V3D STD_GRAV = V3D(0, 0, -G_m_s2);
 
+template<typename T>
+Eigen::Matrix<T, 3, 3> RPYtoRot(const T &roll, const T &pitch, const T &yaw) {
+    using std::cos;
+    using std::sin;
+    const T cr = cos(roll);
+    const T sr = sin(roll);
+    const T cp = cos(pitch);
+    const T sp = sin(pitch);
+    const T cy = cos(yaw);
+    const T sy = sin(yaw);
+
+    Eigen::Matrix<T, 3, 3> R;
+    R(0, 0) = cy * cp;
+    R(0, 1) = cy * sp * sr - sy * cr;
+    R(0, 2) = cy * sp * cr + sy * sr;
+    R(1, 0) = sy * cp;
+    R(1, 1) = sy * sp * sr + cy * cr;
+    R(1, 2) = sy * sp * cr - cy * sr;
+    R(2, 0) = -sp;
+    R(2, 1) = cp * sr;
+    R(2, 2) = cp * cr;
+    return R;
+}
+
 // Lidar Inertial Initialization
 // States needed by Initialization
 struct CalibState {
@@ -158,6 +182,80 @@ struct Angular_Vel_Cost {
     double deltaT_LI;
 };
 
+struct Angular_Vel_Cost_Yaw {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    Angular_Vel_Cost_Yaw(V3D IMU_ang_vel_, V3D Lidar_ang_vel_, double fixed_roll_, double fixed_pitch_) :
+            IMU_ang_vel(IMU_ang_vel_), Lidar_ang_vel(Lidar_ang_vel_),
+            fixed_roll(fixed_roll_), fixed_pitch(fixed_pitch_) {}
+
+    template<typename T>
+    bool operator()(const T *yaw, T *residual) const {
+        Eigen::Matrix<T, 3, 1> IMU_ang_vel_T = IMU_ang_vel.cast<T>();
+        Eigen::Matrix<T, 3, 1> Lidar_ang_vel_T = Lidar_ang_vel.cast<T>();
+        Eigen::Matrix<T, 3, 3> R_LI = RPYtoRot(T(fixed_roll), T(fixed_pitch), yaw[0]);
+        Eigen::Matrix<T, 3, 1> resi = R_LI * Lidar_ang_vel_T - IMU_ang_vel_T;
+        residual[0] = resi[0];
+        residual[1] = resi[1];
+        residual[2] = resi[2];
+        return true;
+    }
+
+    static ceres::CostFunction *
+    Create(const V3D IMU_ang_vel_, const V3D Lidar_ang_vel_, const double fixed_roll_, const double fixed_pitch_) {
+        return (new ceres::AutoDiffCostFunction<Angular_Vel_Cost_Yaw, 3, 1>(
+                new Angular_Vel_Cost_Yaw(IMU_ang_vel_, Lidar_ang_vel_, fixed_roll_, fixed_pitch_)));
+    }
+
+    V3D IMU_ang_vel;
+    V3D Lidar_ang_vel;
+    double fixed_roll;
+    double fixed_pitch;
+};
+
+struct Angular_Vel_Cost_Yaw_Bias_Time {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    Angular_Vel_Cost_Yaw_Bias_Time(V3D IMU_ang_vel_, V3D IMU_ang_acc_, V3D Lidar_ang_vel_, double deltaT_LI_,
+                                   double fixed_roll_, double fixed_pitch_) :
+            IMU_ang_vel(IMU_ang_vel_), IMU_ang_acc(IMU_ang_acc_), Lidar_ang_vel(Lidar_ang_vel_),
+            deltaT_LI(deltaT_LI_), fixed_roll(fixed_roll_), fixed_pitch(fixed_pitch_) {}
+
+    template<typename T>
+    bool operator()(const T *yaw, const T *b_g, const T *t, T *residual) const {
+        Eigen::Matrix<T, 3, 1> IMU_ang_vel_T = IMU_ang_vel.cast<T>();
+        Eigen::Matrix<T, 3, 1> IMU_ang_acc_T = IMU_ang_acc.cast<T>();
+        Eigen::Matrix<T, 3, 1> Lidar_ang_vel_T = Lidar_ang_vel.cast<T>();
+        T deltaT_LI_T{deltaT_LI};
+
+        Eigen::Matrix<T, 3, 3> R_LI = RPYtoRot(T(fixed_roll), T(fixed_pitch), yaw[0]);
+        Eigen::Matrix<T, 3, 1> bias_g{b_g[0], b_g[1], b_g[2]};
+        T td{t[0]};
+
+        Eigen::Matrix<T, 3, 1> resi =
+                R_LI * Lidar_ang_vel_T - IMU_ang_vel_T - (deltaT_LI_T + td) * IMU_ang_acc_T + bias_g;
+        residual[0] = resi[0];
+        residual[1] = resi[1];
+        residual[2] = resi[2];
+        return true;
+    }
+
+    static ceres::CostFunction *
+    Create(const V3D IMU_ang_vel_, const V3D IMU_ang_acc_, const V3D Lidar_ang_vel_, const double deltaT_LI_,
+           const double fixed_roll_, const double fixed_pitch_) {
+        return (new ceres::AutoDiffCostFunction<Angular_Vel_Cost_Yaw_Bias_Time, 3, 1, 3, 1>(
+                new Angular_Vel_Cost_Yaw_Bias_Time(IMU_ang_vel_, IMU_ang_acc_, Lidar_ang_vel_, deltaT_LI_,
+                                                   fixed_roll_, fixed_pitch_)));
+    }
+
+    V3D IMU_ang_vel;
+    V3D IMU_ang_acc;
+    V3D Lidar_ang_vel;
+    double deltaT_LI;
+    double fixed_roll;
+    double fixed_pitch;
+};
+
 struct Linear_acc_Cost {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
@@ -263,6 +361,10 @@ public:
 
     void solve_Rot_bias_gyro(double &timediff_imu_wrt_lidar);
 
+    void solve_Rotation_fixed_rp();
+
+    void solve_Rot_bias_gyro_fixed_rp(double &timediff_imu_wrt_lidar);
+
     void solve_trans_biasacc_grav();
 
     void LI_Initialization(int &orig_odom_freq, int &cut_frame_num, double &timediff_imu_wrt_lidar,
@@ -275,6 +377,10 @@ public:
     void fout_before_filter();
 
     void print_initialization_result(double &time_L_I, M3D &R_L_I, V3D &p_L_I, V3D &bias_g, V3D &bias_a, V3D gravity);
+
+    void set_rotation_calibration_mode(const string &mode, const V3D &fixed_rpy_rad, const double &yaw_initial_rad);
+
+    void set_translation_calibration(const bool &estimate_translation, const V3D &fixed_T_LI);
 
     inline double get_lag_time_1() {
         return time_lag_1;
@@ -353,6 +459,11 @@ private:
     double time_lag_1;            //Time offset estimated by cross-correlation
     double time_lag_2;            //Time offset estimated by unified optimization
     int lag_IMU_wtr_Lidar;        //positive: timestamp of IMU is larger than that of LiDAR
+    string rotation_calib_mode;    // full, fixed_rp
+    V3D fixed_R_LI_rpy;
+    V3D fixed_T_LI_config;
+    double yaw_initial;
+    bool estimate_T_LI;
 };
 
 #endif

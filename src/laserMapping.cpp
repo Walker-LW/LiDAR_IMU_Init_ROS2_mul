@@ -66,6 +66,14 @@ double time_lag_IMU_wtr_lidar = 0.0, move_start_time = 0.0, online_calib_starts_
 double online_refine_time = 20.0; // unit: s
 vector<double> Trans_LI_cov(3, 0.0005);
 vector<double> Rot_LI_cov(3, 0.00005);
+string rotation_calib_mode = "full";
+vector<double> fixed_R_LI_rpy_deg(3, 0.0);
+vector<double> fixed_T_LI(3, 0.0);
+double yaw_initial_deg = 0.0;
+bool estimate_T_LI_init = true;
+bool online_refine_extrinsic = true;
+bool lock_online_roll_pitch = false;
+bool lock_online_translation = false;
 V3D mean_acc = Zero3d;
 ofstream fout_result;
 
@@ -740,6 +748,14 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 void fileout_calib_result()
 {
     fout_result.setf(ios::fixed);
+    fout_result << "Rotation calibration mode          = " << rotation_calib_mode << endl;
+    fout_result << "Estimate translation in init       = " << (estimate_T_LI_init ? "true" : "false") << endl;
+    fout_result << "Online refine extrinsic            = " << (online_refine_extrinsic ? "true" : "false") << endl;
+    if (rotation_calib_mode != "full") {
+        fout_result << "Fixed RPY seed LiDAR to IMU (deg)  = "
+                    << fixed_R_LI_rpy_deg[0] << " " << fixed_R_LI_rpy_deg[1] << " "
+                    << yaw_initial_deg << endl;
+    }
     fout_result << setprecision(6)
                 << "Rotation LiDAR to IMU (degree)     = " << RotMtoEuler(state.offset_R_L_I).transpose() * 57.3
                 << endl;
@@ -762,6 +778,8 @@ void print_refine_result()
 {
     cout.setf(ios::fixed);
     cout << endl;
+    printf(BOLDGREEN "[Final Result] " RESET);
+    cout << "Rotation calibration mode = " << rotation_calib_mode << endl;
     printf(BOLDGREEN "[Final Result] " RESET);
     cout << setprecision(6)
          << "Rotation LiDAR to IMU    = " << RotMtoEuler(state.offset_R_L_I).transpose() * 57.3 << " deg" << endl;
@@ -832,6 +850,14 @@ public:
         this->declare_parameter<double>("initialization.data_accum_length", Init_LI->data_accum_length);
         this->declare_parameter<std::vector<double>>("initialization.Rot_LI_cov", Rot_LI_cov);
         this->declare_parameter<std::vector<double>>("initialization.Trans_LI_cov", Trans_LI_cov);
+        this->declare_parameter<std::string>("initialization.rotation_calib_mode", rotation_calib_mode);
+        this->declare_parameter<std::vector<double>>("initialization.fixed_R_LI_rpy_deg", fixed_R_LI_rpy_deg);
+        this->declare_parameter<double>("initialization.yaw_initial_deg", yaw_initial_deg);
+        this->declare_parameter<bool>("initialization.estimate_T_LI", estimate_T_LI_init);
+        this->declare_parameter<std::vector<double>>("initialization.fixed_T_LI", fixed_T_LI);
+        this->declare_parameter<bool>("initialization.online_refine_extrinsic", online_refine_extrinsic);
+        this->declare_parameter<bool>("initialization.lock_online_roll_pitch", lock_online_roll_pitch);
+        this->declare_parameter<bool>("initialization.lock_online_translation", lock_online_translation);
         this->declare_parameter<bool>("publish.path_en", path_en);
         this->declare_parameter<bool>("publish.scan_publish_en", scan_pub_en);
         this->declare_parameter<bool>("publish.dense_publish_en", dense_pub_en);
@@ -867,6 +893,14 @@ public:
         this->get_parameter_or<double>("initialization.data_accum_length", Init_LI->data_accum_length, 300.0);
         this->get_parameter_or<std::vector<double>>("initialization.Rot_LI_cov", Rot_LI_cov, std::vector<double>());
         this->get_parameter_or<std::vector<double>>("initialization.Trans_LI_cov", Trans_LI_cov, std::vector<double>());
+        this->get_parameter_or<std::string>("initialization.rotation_calib_mode", rotation_calib_mode, "full");
+        this->get_parameter_or<std::vector<double>>("initialization.fixed_R_LI_rpy_deg", fixed_R_LI_rpy_deg, std::vector<double>());
+        this->get_parameter_or<double>("initialization.yaw_initial_deg", yaw_initial_deg, 0.0);
+        this->get_parameter_or<bool>("initialization.estimate_T_LI", estimate_T_LI_init, true);
+        this->get_parameter_or<std::vector<double>>("initialization.fixed_T_LI", fixed_T_LI, std::vector<double>());
+        this->get_parameter_or<bool>("initialization.online_refine_extrinsic", online_refine_extrinsic, true);
+        this->get_parameter_or<bool>("initialization.lock_online_roll_pitch", lock_online_roll_pitch, false);
+        this->get_parameter_or<bool>("initialization.lock_online_translation", lock_online_translation, false);
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
@@ -876,6 +910,21 @@ public:
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
 
         cout << "lidar_type: " << lidar_type << endl;
+        if (Rot_LI_cov.size() != 3) Rot_LI_cov = vector<double>(3, 0.00005);
+        if (Trans_LI_cov.size() != 3) Trans_LI_cov = vector<double>(3, 0.0001);
+        if (fixed_R_LI_rpy_deg.size() != 3) fixed_R_LI_rpy_deg = vector<double>(3, 0.0);
+        if (fixed_T_LI.size() != 3) fixed_T_LI = vector<double>(3, 0.0);
+        V3D fixed_R_LI_rpy_rad(deg2rad(fixed_R_LI_rpy_deg[0]),
+                               deg2rad(fixed_R_LI_rpy_deg[1]),
+                               deg2rad(fixed_R_LI_rpy_deg[2]));
+        Init_LI->set_rotation_calibration_mode(rotation_calib_mode, fixed_R_LI_rpy_rad, deg2rad(yaw_initial_deg));
+        Init_LI->set_translation_calibration(estimate_T_LI_init, V3D(VEC_FROM_ARRAY(fixed_T_LI)));
+        cout << "Rotation calibration mode: " << rotation_calib_mode << endl;
+        if (rotation_calib_mode != "full") {
+            cout << "Fixed LiDAR-to-IMU roll/pitch/yaw seed (deg): "
+                 << fixed_R_LI_rpy_deg[0] << " " << fixed_R_LI_rpy_deg[1] << " "
+                 << yaw_initial_deg << endl;
+        }
         cout << "LiDAR-only odometry starts." << endl;
 
         path.header.stamp = rclcpp::Time(lidar_end_time);
@@ -1156,6 +1205,18 @@ void LaserMappingNode::timer_callback()
                     V3D H_R_LI = point_this_L_cross * state.offset_R_L_I.transpose() * state.rot_end.transpose() *
                                     norm_vec;
                     V3D H_T_LI = state.rot_end.transpose() * norm_vec;
+                    if (!online_refine_extrinsic) {
+                        H_R_LI.setZero();
+                        H_T_LI.setZero();
+                    } else {
+                        if (lock_online_roll_pitch || rotation_calib_mode == "fixed_rp") {
+                            H_R_LI(0) = 0.0;
+                            H_R_LI(1) = 0.0;
+                        }
+                        if (lock_online_translation || !estimate_T_LI_init) {
+                            H_T_LI.setZero();
+                        }
+                    }
                     V3D A(point_crossmat * state.rot_end.transpose() * norm_vec);
                     Hsub.row(i) << VEC_FROM_ARRAY(A), norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(H_R_LI), VEC_FROM_ARRAY(H_T_LI);
                 }
@@ -1185,6 +1246,17 @@ void LaserMappingNode::timer_callback()
 
             // state update
             state += solution;
+            if (imu_en && rotation_calib_mode == "fixed_rp")
+            {
+                V3D cur_ext_rpy = RotMtoEuler(state.offset_R_L_I);
+                state.offset_R_L_I = RPYtoRot(deg2rad(fixed_R_LI_rpy_deg[0]),
+                                              deg2rad(fixed_R_LI_rpy_deg[1]),
+                                              cur_ext_rpy(2));
+            }
+            if (imu_en && !estimate_T_LI_init)
+            {
+                state.offset_T_L_I = V3D(VEC_FROM_ARRAY(fixed_T_LI));
+            }
 
             rot_add = solution.block<3, 1>(0, 0);
             T_add = solution.block<3, 1>(3, 0);

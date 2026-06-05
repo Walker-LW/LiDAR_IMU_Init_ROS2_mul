@@ -8,7 +8,9 @@ email: zhufc@connect.hku.hk
 */
 
 LI_Init::LI_Init()
-        : time_delay_IMU_wtr_Lidar(0.0), time_lag_1(0.0), time_lag_2(0.0), lag_IMU_wtr_Lidar(0) {
+        : time_delay_IMU_wtr_Lidar(0.0), time_lag_1(0.0), time_lag_2(0.0), lag_IMU_wtr_Lidar(0),
+          rotation_calib_mode("full"), fixed_R_LI_rpy(Zero3d), fixed_T_LI_config(Zero3d),
+          yaw_initial(0.0), estimate_T_LI(true) {
     fout_LiDAR_meas.open(FILE_DIR("LiDAR_meas.txt"), ios::out);
     fout_IMU_meas.open(FILE_DIR("IMU_meas.txt"), ios::out);
     fout_before_filt_IMU.open(FILE_DIR("IMU_before_filter.txt"), ios::out);
@@ -24,6 +26,21 @@ LI_Init::LI_Init()
 }
 
 LI_Init::~LI_Init() = default;
+
+void LI_Init::set_rotation_calibration_mode(const string &mode, const V3D &fixed_rpy_rad,
+                                            const double &yaw_initial_rad) {
+    rotation_calib_mode = mode;
+    fixed_R_LI_rpy = fixed_rpy_rad;
+    yaw_initial = yaw_initial_rad;
+}
+
+void LI_Init::set_translation_calibration(const bool &estimate_translation, const V3D &fixed_T_LI) {
+    estimate_T_LI = estimate_translation;
+    fixed_T_LI_config = fixed_T_LI;
+    if (!estimate_T_LI) {
+        Trans_Lidar_wrt_IMU = fixed_T_LI_config;
+    }
+}
 
 void LI_Init::set_IMU_state(const deque<CalibState> &IMU_states) {
     IMU_state_group.assign(IMU_states.begin(), IMU_states.end() - 1);
@@ -401,6 +418,71 @@ void LI_Init::solve_Rot_bias_gyro(double &timediff_imu_wrt_lidar) {
     }
 }
 
+void LI_Init::solve_Rotation_fixed_rp() {
+    double yaw[1] = {yaw_initial};
+
+    ceres::Problem problem_rot;
+    problem_rot.AddParameterBlock(yaw, 1);
+
+    for (size_t i = 0; i < IMU_state_group.size(); i++) {
+        problem_rot.AddResidualBlock(Angular_Vel_Cost_Yaw::Create(IMU_state_group[i].ang_vel,
+                                                                  Lidar_state_group[i].ang_vel,
+                                                                  fixed_R_LI_rpy(0),
+                                                                  fixed_R_LI_rpy(1)),
+                                     nullptr,
+                                     yaw);
+    }
+
+    ceres::Solver::Options options_quat;
+    ceres::Solver::Summary summary_quat;
+    ceres::Solve(options_quat, &problem_rot, &summary_quat);
+    Rot_Lidar_wrt_IMU = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), yaw[0]);
+}
+
+void LI_Init::solve_Rot_bias_gyro_fixed_rp(double &timediff_imu_wrt_lidar) {
+    V3D rpy = RotMtoEuler(Rot_Lidar_wrt_IMU);
+    double yaw[1] = {rpy(2)};
+    double bias_g[3] = {0, 0, 0};
+    double time_lag2 = 0;
+
+    ceres::Problem problem_ang_vel;
+    problem_ang_vel.AddParameterBlock(yaw, 1);
+    problem_ang_vel.AddParameterBlock(bias_g, 3);
+
+    for (int i = 0; i < IMU_state_group.size(); i++) {
+        double deltaT = Lidar_state_group[i].timeStamp - IMU_state_group[i].timeStamp;
+        problem_ang_vel.AddResidualBlock(Angular_Vel_Cost_Yaw_Bias_Time::Create(IMU_state_group[i].ang_vel,
+                                                                                IMU_state_group[i].ang_acc,
+                                                                                Lidar_state_group[i].ang_vel,
+                                                                                deltaT,
+                                                                                fixed_R_LI_rpy(0),
+                                                                                fixed_R_LI_rpy(1)),
+                                         nullptr,
+                                         yaw,
+                                         bias_g,
+                                         &time_lag2);
+    }
+
+    ceres::Solver::Options options_quat;
+    ceres::Solver::Summary summary_quat;
+    ceres::Solve(options_quat, &problem_ang_vel, &summary_quat);
+
+    Rot_Lidar_wrt_IMU = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), yaw[0]);
+    gyro_bias = V3D(bias_g[0], bias_g[1], bias_g[2]);
+    time_lag_2 = time_lag2;
+    time_delay_IMU_wtr_Lidar = time_lag_1 + time_lag_2;
+    cout << "Total time delay (IMU wtr Lidar): " << time_delay_IMU_wtr_Lidar + timediff_imu_wrt_lidar << " s" << endl;
+    cout << "Using LIO: SUBTRACT this value from IMU timestamp" << endl
+         << "           or ADD this value to LiDAR timestamp." << endl << endl;
+
+    IMU_time_compensate(get_lag_time_2(), false);
+
+    for (int i = 0; i < Lidar_state_group.size(); i++) {
+        fout_after_rot << setprecision(12) << (Rot_Lidar_wrt_IMU * Lidar_state_group[i].ang_vel + gyro_bias).transpose()
+                       << " " << Lidar_state_group[i].timeStamp << endl;
+    }
+}
+
 void LI_Init::solve_trans_biasacc_grav() {
     M3D Rot_Init = Eye3d;
     Rot_Init.diagonal() = V3D(1, 1, 1);
@@ -427,6 +509,15 @@ void LI_Init::solve_trans_biasacc_grav() {
     problem_acc.AddParameterBlock(R_GL0_quat, 4, quatParam);
     problem_acc.AddParameterBlock(bias_aL, 3);
     problem_acc.AddParameterBlock(Trans_IL, 3);
+
+    const bool fix_translation = !estimate_T_LI;
+    if (fix_translation) {
+        V3D fixed_Trans_IL = -Rot_Lidar_wrt_IMU.transpose() * fixed_T_LI_config;
+        Trans_IL[0] = fixed_Trans_IL(0);
+        Trans_IL[1] = fixed_Trans_IL(1);
+        Trans_IL[2] = fixed_Trans_IL(2);
+        problem_acc.SetParameterBlockConstant(Trans_IL);
+    }
 
     //Jacobian of acc_bias, gravity, Translation
     int Jaco_size = 3 * Lidar_state_group.size();
@@ -474,7 +565,11 @@ void LI_Init::solve_trans_biasacc_grav() {
     acc_bias = Rot_Lidar_wrt_IMU * bias_a_Lidar;
 
     V3D Trans_IL_vec(Trans_IL[0], Trans_IL[1], Trans_IL[2]);
-    Trans_Lidar_wrt_IMU = -Rot_Lidar_wrt_IMU * Trans_IL_vec;
+    if (!fix_translation) {
+        Trans_Lidar_wrt_IMU = -Rot_Lidar_wrt_IMU * Trans_IL_vec;
+    } else {
+        Trans_Lidar_wrt_IMU = fixed_T_LI_config;
+    }
 
     for (size_t i = 0; i < IMU_state_group.size(); i++) {
         V3D acc_I = Lidar_state_group[i].rot_end * Rot_Lidar_wrt_IMU.transpose() * IMU_state_group[i].linear_acc -
@@ -615,9 +710,14 @@ void LI_Init::LI_Initialization(int &orig_odom_freq, int &cut_frame_num, double 
     set_states_2nd_filter(IMU_after_2nd_zero_phase, Lidar_after_2nd_zero_phase);
 
 
-    solve_Rotation_only();
-
-    solve_Rot_bias_gyro(timediff_imu_wrt_lidar);
+    cout << "[Initialization] Rotation calibration mode: " << rotation_calib_mode << endl;
+    if (rotation_calib_mode == "fixed_rp") {
+        solve_Rotation_fixed_rp();
+        solve_Rot_bias_gyro_fixed_rp(timediff_imu_wrt_lidar);
+    } else {
+        solve_Rotation_only();
+        solve_Rot_bias_gyro(timediff_imu_wrt_lidar);
+    }
 
     acc_interpolate();
 
