@@ -11,7 +11,9 @@ LI_Init::LI_Init()
         : time_delay_IMU_wtr_Lidar(0.0), time_lag_1(0.0), time_lag_2(0.0), lag_IMU_wtr_Lidar(0),
           rotation_calib_mode("full"), fixed_R_LI_rpy(Zero3d), fixed_T_LI_config(Zero3d),
           static_acc_mean(Zero3d), static_gyr_mean(Zero3d),
-          yaw_initial(0.0), estimate_T_LI(true), static_imu_valid(false), static_imu_count(0) {
+          yaw_initial(0.0), estimate_T_LI(true), static_imu_valid(false),
+          yaw_residual_eval_enable(false), yaw_residual_eval_range_deg(5.0),
+          yaw_residual_eval_step_deg(0.5), static_imu_count(0) {
     fout_LiDAR_meas.open(FILE_DIR("LiDAR_meas.txt"), ios::out);
     fout_IMU_meas.open(FILE_DIR("IMU_meas.txt"), ios::out);
     fout_before_filt_IMU.open(FILE_DIR("IMU_before_filter.txt"), ios::out);
@@ -41,6 +43,160 @@ void LI_Init::set_translation_calibration(const bool &estimate_translation, cons
     if (!estimate_T_LI) {
         Trans_Lidar_wrt_IMU = fixed_T_LI_config;
     }
+}
+
+void LI_Init::set_yaw_residual_evaluation(const bool &enable, const double &range_deg, const double &step_deg) {
+    yaw_residual_eval_enable = enable;
+    yaw_residual_eval_range_deg = range_deg > 0.0 ? range_deg : 5.0;
+    yaw_residual_eval_step_deg = step_deg > 0.0 ? step_deg : 0.5;
+}
+
+void LI_Init::evaluate_yaw_residuals(const string &result_tag) {
+    evaluate_yaw_residuals(result_tag, Rot_Lidar_wrt_IMU, Trans_Lidar_wrt_IMU, gyro_bias, acc_bias, Grav_L0);
+}
+
+void LI_Init::evaluate_yaw_residuals(const string &result_tag, const M3D &R_LI_eval, const V3D &T_LI_eval,
+                                     const V3D &gyro_bias_eval, const V3D &acc_bias_eval,
+                                     const V3D &gravity_eval) {
+    if (!yaw_residual_eval_enable) {
+        return;
+    }
+    if (IMU_state_group.empty() || Lidar_state_group.empty()) {
+        cout << "[Yaw Residual Eval] Skip: no initialized LiDAR/IMU state data." << endl;
+        return;
+    }
+
+    const size_t sample_num = std::min(IMU_state_group.size(), Lidar_state_group.size());
+    if (sample_num == 0) {
+        cout << "[Yaw Residual Eval] Skip: zero synchronized samples." << endl;
+        return;
+    }
+
+    const V3D base_rpy = RotMtoEuler(R_LI_eval);
+    const double base_roll = rotation_calib_mode == "full" ? base_rpy(0) : fixed_R_LI_rpy(0);
+    const double base_pitch = rotation_calib_mode == "full" ? base_rpy(1) : fixed_R_LI_rpy(1);
+    const double base_yaw = base_rpy(2);
+    const V3D fixed_acc_bias_imu = acc_bias_eval;
+    const V3D fixed_gyro_bias = gyro_bias_eval;
+    const V3D fixed_T_LI = T_LI_eval;
+    const V3D fixed_gravity = gravity_eval;
+
+    const string txt_name = "Yaw_residual_eval_" + result_tag + ".txt";
+    const string svg_name = "Yaw_residual_eval_" + result_tag + ".svg";
+    ofstream fout_eval(RESULT_FILE_DIR(txt_name), ios::out);
+    if (!fout_eval) {
+        cout << "[Yaw Residual Eval] Failed to open result/" << txt_name << endl;
+        return;
+    }
+
+    fout_eval << "# Yaw residual evaluation after calibration" << endl;
+    fout_eval << "# result_tag: " << result_tag << endl;
+    fout_eval << "# It only changes LiDAR-to-IMU yaw and does not re-optimize bias, gravity, time, or translation." << endl;
+    fout_eval << "# Residual samples are the batch-initialization synchronized LiDAR/IMU states." << endl;
+    fout_eval << "# rotation_calib_mode: " << rotation_calib_mode << endl;
+    fout_eval << "# base_rpy_deg: " << base_rpy.transpose() * 57.3 << endl;
+    fout_eval << "# fixed_T_LI_m: " << fixed_T_LI.transpose() << endl;
+    fout_eval << "# gyro_bias_rad_s: " << fixed_gyro_bias.transpose() << endl;
+    fout_eval << "# acc_bias_imu_m_s2: " << fixed_acc_bias_imu.transpose() << endl;
+    fout_eval << "# gravity_m_s2: " << fixed_gravity.transpose() << endl;
+    fout_eval << "# Columns: yaw_offset_deg yaw_deg gyro_rmse gyro_mean accel_rmse accel_mean sample_num" << endl;
+
+    vector<double> yaw_offsets;
+    vector<double> gyro_rmse_vec;
+    vector<double> accel_rmse_vec;
+    double best_acc_rmse = DBL_MAX;
+    double best_acc_offset = 0.0;
+    double best_gyro_rmse = DBL_MAX;
+    double best_gyro_offset = 0.0;
+
+    const int step_count = static_cast<int>(std::floor((2.0 * yaw_residual_eval_range_deg) /
+                                                       yaw_residual_eval_step_deg + 0.5));
+    for (int k = 0; k <= step_count; ++k) {
+        double offset_deg = -yaw_residual_eval_range_deg + k * yaw_residual_eval_step_deg;
+        if (offset_deg > yaw_residual_eval_range_deg + 1e-9) {
+            offset_deg = yaw_residual_eval_range_deg;
+        }
+        const double yaw = base_yaw + deg2rad(offset_deg);
+        const M3D R_LI_test = RPYtoRot(base_roll, base_pitch, yaw);
+        const V3D bias_a_lidar_test = R_LI_test.transpose() * fixed_acc_bias_imu;
+        const V3D T_IL_test = -R_LI_test.transpose() * fixed_T_LI;
+
+        double gyro_sq_sum = 0.0;
+        double gyro_norm_sum = 0.0;
+        double accel_sq_sum = 0.0;
+        double accel_norm_sum = 0.0;
+
+        for (size_t i = 0; i < sample_num; ++i) {
+            const CalibState &imu = IMU_state_group[i];
+            const CalibState &lidar = Lidar_state_group[i];
+
+            V3D gyro_res = R_LI_test * lidar.ang_vel + fixed_gyro_bias - imu.ang_vel;
+            gyro_sq_sum += gyro_res.squaredNorm();
+            gyro_norm_sum += gyro_res.norm();
+
+            M3D lidar_omg_skew, lidar_angacc_skew;
+            lidar_omg_skew << SKEW_SYM_MATRX(lidar.ang_vel);
+            lidar_angacc_skew << SKEW_SYM_MATRX(lidar.ang_acc);
+            M3D jacob_trans = lidar_omg_skew * lidar_omg_skew + lidar_angacc_skew;
+
+            V3D accel_res = lidar.rot_end * R_LI_test.transpose() * imu.linear_acc
+                            - lidar.rot_end * bias_a_lidar_test
+                            + fixed_gravity
+                            - lidar.linear_acc
+                            - lidar.rot_end * jacob_trans * T_IL_test;
+            accel_sq_sum += accel_res.squaredNorm();
+            accel_norm_sum += accel_res.norm();
+        }
+
+        const double gyro_rmse = std::sqrt(gyro_sq_sum / sample_num);
+        const double gyro_mean = gyro_norm_sum / sample_num;
+        const double accel_rmse = std::sqrt(accel_sq_sum / sample_num);
+        const double accel_mean = accel_norm_sum / sample_num;
+
+        yaw_offsets.push_back(offset_deg);
+        gyro_rmse_vec.push_back(gyro_rmse);
+        accel_rmse_vec.push_back(accel_rmse);
+
+        if (accel_rmse < best_acc_rmse) {
+            best_acc_rmse = accel_rmse;
+            best_acc_offset = offset_deg;
+        }
+        if (gyro_rmse < best_gyro_rmse) {
+            best_gyro_rmse = gyro_rmse;
+            best_gyro_offset = offset_deg;
+        }
+
+        fout_eval << fixed << setprecision(6)
+                  << offset_deg << " "
+                  << (yaw * 57.3) << " "
+                  << gyro_rmse << " "
+                  << gyro_mean << " "
+                  << accel_rmse << " "
+                  << accel_mean << " "
+                  << sample_num << endl;
+    }
+    fout_eval.close();
+
+    try {
+        plt::figure_size(1000, 650);
+        plt::named_plot("gyro RMSE (rad/s)", yaw_offsets, gyro_rmse_vec, "b-");
+        plt::named_plot("accel RMSE (m/s^2)", yaw_offsets, accel_rmse_vec, "r-");
+        plt::xlabel("Yaw offset from calibrated value (deg)");
+        plt::ylabel("Residual RMSE");
+        plt::title("Yaw residual evaluation");
+        plt::legend();
+        plt::grid(true);
+        plt::save(RESULT_FILE_DIR(svg_name));
+        plt::close();
+    } catch (...) {
+        cout << "[Yaw Residual Eval] Text result saved, but SVG curve generation failed." << endl;
+    }
+
+    cout << "[Yaw Residual Eval] Saved result/" << txt_name << " and result/" << svg_name << endl;
+    cout << "[Yaw Residual Eval] Best accel RMSE offset: " << best_acc_offset
+         << " deg, RMSE: " << best_acc_rmse << endl;
+    cout << "[Yaw Residual Eval] Best gyro RMSE offset: " << best_gyro_offset
+         << " deg, RMSE: " << best_gyro_rmse << endl;
 }
 
 void LI_Init::estimate_static_imu_state(const double &move_start_time) {

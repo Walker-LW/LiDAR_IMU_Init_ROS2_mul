@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <ceres/ceres.h>
 #include <sys/time.h>
+#include <vector>
 #include "matplotlibcpp.h"
 
 #define FILE_DIR(name)     (string(string(ROOT_DIR) + "Log/"+ name))
@@ -439,6 +440,14 @@ public:
 
     void estimate_static_imu_state(const double &move_start_time);
 
+    void set_yaw_residual_evaluation(const bool &enable, const double &range_deg, const double &step_deg);
+
+    void evaluate_yaw_residuals(const string &result_tag = "init");
+
+    void evaluate_yaw_residuals(const string &result_tag, const M3D &R_LI_eval, const V3D &T_LI_eval,
+                                const V3D &gyro_bias_eval, const V3D &acc_bias_eval,
+                                const V3D &gravity_eval);
+
     inline double get_lag_time_1() {
         return time_lag_1;
     }
@@ -524,6 +533,9 @@ private:
     double yaw_initial;
     bool estimate_T_LI;
     bool static_imu_valid;
+    bool yaw_residual_eval_enable;
+    double yaw_residual_eval_range_deg;
+    double yaw_residual_eval_step_deg;
     int static_imu_count;
 };
 

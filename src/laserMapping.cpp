@@ -74,6 +74,9 @@ bool estimate_T_LI_init = true;
 bool online_refine_extrinsic = true;
 bool lock_online_roll_pitch = false;
 bool lock_online_translation = false;
+bool enable_yaw_residual_eval = false;
+double yaw_eval_range_deg = 5.0;
+double yaw_eval_step_deg = 0.5;
 V3D mean_acc = Zero3d;
 ofstream fout_result;
 
@@ -859,6 +862,9 @@ public:
         this->declare_parameter<bool>("initialization.online_refine_extrinsic", online_refine_extrinsic);
         this->declare_parameter<bool>("initialization.lock_online_roll_pitch", lock_online_roll_pitch);
         this->declare_parameter<bool>("initialization.lock_online_translation", lock_online_translation);
+        this->declare_parameter<bool>("initialization.enable_yaw_residual_eval", enable_yaw_residual_eval);
+        this->declare_parameter<double>("initialization.yaw_eval_range_deg", yaw_eval_range_deg);
+        this->declare_parameter<double>("initialization.yaw_eval_step_deg", yaw_eval_step_deg);
         this->declare_parameter<bool>("publish.path_en", path_en);
         this->declare_parameter<bool>("publish.scan_publish_en", scan_pub_en);
         this->declare_parameter<bool>("publish.dense_publish_en", dense_pub_en);
@@ -902,6 +908,9 @@ public:
         this->get_parameter_or<bool>("initialization.online_refine_extrinsic", online_refine_extrinsic, true);
         this->get_parameter_or<bool>("initialization.lock_online_roll_pitch", lock_online_roll_pitch, false);
         this->get_parameter_or<bool>("initialization.lock_online_translation", lock_online_translation, false);
+        this->get_parameter_or<bool>("initialization.enable_yaw_residual_eval", enable_yaw_residual_eval, false);
+        this->get_parameter_or<double>("initialization.yaw_eval_range_deg", yaw_eval_range_deg, 5.0);
+        this->get_parameter_or<double>("initialization.yaw_eval_step_deg", yaw_eval_step_deg, 0.5);
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
@@ -928,6 +937,7 @@ public:
                                deg2rad(fixed_R_LI_rpy_deg[2]));
         Init_LI->set_rotation_calibration_mode(rotation_calib_mode, fixed_R_LI_rpy_rad, deg2rad(yaw_initial_deg));
         Init_LI->set_translation_calibration(estimate_T_LI_init, V3D(VEC_FROM_ARRAY(fixed_T_LI)));
+        Init_LI->set_yaw_residual_evaluation(enable_yaw_residual_eval, yaw_eval_range_deg, yaw_eval_step_deg);
         cout << "Rotation calibration mode: " << rotation_calib_mode << endl;
         if (rotation_calib_mode != "full") {
             cout << "Fixed LiDAR-to-IMU roll/pitch/yaw seed (deg): "
@@ -1391,6 +1401,8 @@ void LaserMappingNode::timer_callback()
                 print_refine_result();
                 fout_result << "Refinement result:" << endl;
                 fileout_calib_result();
+                Init_LI->evaluate_yaw_residuals("refine", state.offset_R_L_I, state.offset_T_L_I,
+                                                state.bias_g, state.bias_a, state.gravity);
                 string path = ament_index_cpp::get_package_share_directory("lidar_imu_init");
                 cout << "path ---------------------- " << path << endl;
                 path += "/result/Initialization_result.txt";
@@ -1445,6 +1457,7 @@ void LaserMappingNode::timer_callback()
                 // Output Initialization result
                 fout_result << "Initialization result:" << endl;
                 fileout_calib_result();
+                Init_LI->evaluate_yaw_residuals("init");
             }
         }
     }

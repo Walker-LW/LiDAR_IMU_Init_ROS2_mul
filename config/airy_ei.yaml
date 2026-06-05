@@ -29,6 +29,10 @@ laser_mapping:
         online_refine_extrinsic: true
         lock_online_roll_pitch: false
         lock_online_translation: false
+        # Post-calibration yaw residual evaluation. Disabled by default and does not affect optimization.
+        enable_yaw_residual_eval: false
+        yaw_eval_range_deg: 5.0
+        yaw_eval_step_deg: 0.5     #它表示扫描步长，单位也是度。
 
     mapping:
         filter_size_surf: 0.15
