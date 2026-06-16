@@ -84,6 +84,15 @@ MatrixXd Jaco_rot(30000, 3);
 ofstream fout_out;
 FILE *fp;
 
+string calib_result_filename()
+{
+    if (rotation_calib_mode == "fixed_rp")
+        return "Initialization_result_fixed_rp.txt";
+    if (rotation_calib_mode == "yaw_circular")
+        return "Initialization_result_yaw_circular.txt";
+    return "Initialization_result.txt";
+}
+
 vector<BoxPointType> cub_needrm;
 deque<PointCloudXYZI::Ptr> lidar_buffer;
 deque<double> time_buffer;
@@ -323,7 +332,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2 &msg)
 
     last_timestamp_lidar = cur_time;
 
-    if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty())
+    if (!imu_en && abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty())
     {
         timediff_set_flg = true;
         timediff_imu_wrt_lidar = last_timestamp_imu - last_timestamp_lidar;
@@ -428,7 +437,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg) 
     }
     last_timestamp_lidar = cur_time;
 
-    if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty()) {
+    if (!imu_en && abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty()) {
         timediff_set_flg = true;
         timediff_imu_wrt_lidar = last_timestamp_imu - last_timestamp_lidar;
         printf("Self sync IMU and LiDAR, HARD time lag is %.10lf \n \n", timediff_imu_wrt_lidar);
@@ -977,7 +986,7 @@ public:
 
         /*** debug record ***/
         fout_out.open(DEBUG_FILE_DIR("mat_out.txt"), ios::out);
-        fout_result.open(RESULT_FILE_DIR("Initialization_result.txt"), ios::out);
+        fout_result.open(RESULT_FILE_DIR(calib_result_filename()), ios::out);
         if (fout_out)
             cout << "~~~~" << ROOT_DIR << " file opened" << endl;
         else
@@ -990,10 +999,10 @@ public:
         }
         else
         {
-            sub_pcl_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 20, standard_pcl_cbk);
+            sub_pcl_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
 
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 1000, imu_cbk);
 
         pubIMU_sync = this->create_publisher<sensor_msgs::msg::Imu>("/li_init/imu/async", 20);
         pubLaserCloudFullRes = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
@@ -1405,7 +1414,7 @@ void LaserMappingNode::timer_callback()
                                                 state.bias_g, state.bias_a, state.gravity);
                 string path = ament_index_cpp::get_package_share_directory("lidar_imu_init");
                 cout << "path ---------------------- " << path << endl;
-                path += "/result/Initialization_result.txt";
+                path += "/result/" + calib_result_filename();
                 cout << endl
                         << "Initialization and refinement result is written to " << endl
                         << BOLDGREEN << path << RESET << endl;
@@ -1428,6 +1437,7 @@ void LaserMappingNode::timer_callback()
 
                 // Transfer to FAST-LIO2
                 imu_en = true;
+                timediff_set_flg = true; //新增
                 state.offset_R_L_I = Init_LI->get_R_LI();
                 state.offset_T_L_I = Init_LI->get_T_LI();
                 state.pos_end = -state.rot_end * state.offset_R_L_I.transpose() * state.offset_T_L_I +

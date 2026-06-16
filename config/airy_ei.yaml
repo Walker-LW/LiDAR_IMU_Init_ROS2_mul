@@ -1,58 +1,68 @@
 laser_mapping:
   ros__parameters:
     common:
-        lid_topic:  "/rslidar_points"
-        imu_topic:  "/imu"
+        lid_topic:  "/top/rslidar_points"   # 雷达点云话题名
+        imu_topic:  "/imu/data"             # IMU 数据话题名
 
     preprocess:
-        lidar_type: 7
-        scan_line: 96
-        blind: 0.3
-        feature_extract_en: false
+        lidar_type: 7                # 雷达类型编号；7 表示 Airy
+        scan_line: 128                # 雷达扫描线数
+        blind: 0.35                   # 雷达盲区半径（单位：米）
+        feature_extract_en: false    # 是否启用点云特征提取
 
     initialization:
-        cut_frame_num: 3 # must be positive integer
-        orig_odom_freq: 10
-        mean_acc_norm: 9.805
-        online_refine_time: 20.0
-        data_accum_length: 500.0
-        Rot_LI_cov: [ 0.00005, 0.00005, 0.00005 ]
-        Trans_LI_cov: [ 0.0001, 0.0001, 0.0001 ]
+        cut_frame_num: 2 # must be positive integer；每次处理合并的点云帧数，必须为正整数
+        orig_odom_freq: 10           # 原始雷达里程计频率（单位：Hz）
+        mean_acc_norm: 9.805         # 当地重力加速度模长（单位：m/s^2）
+        online_refine_time: 20.0     # 初始化完成后的在线外参细化时长（单位：秒）
+        data_accum_length: 50.0     # 初始化数据充分性阈值；越大需要采集越多运动数据
+        Rot_LI_cov: [ 0.00005, 0.00005, 0.00005 ]     # LiDAR 到 IMU 旋转外参协方差初值（roll/pitch/yaw）
+        Trans_LI_cov: [ 0.0001, 0.0001, 0.0001 ]      # LiDAR 到 IMU 平移外参协方差初值（x/y/z）
         # full: original LI-Init; fixed_rp: estimate yaw with fixed LiDAR-to-IMU roll/pitch.
+        # 中文：full 为原始 LI-Init 全量估计；fixed_rp 固定 LiDAR 到 IMU 的 roll/pitch，只估计 yaw。
         # yaw_circular: fixed roll/pitch and fixed T_LI, refine yaw using circular-motion acceleration and static gravity alignment.
-        rotation_calib_mode: "full"
-        fixed_R_LI_rpy_deg: [ 0.0, 0.0, 0.0 ]
-        yaw_initial_deg: 0.0
+        # 中文：yaw_circular 固定 roll/pitch 和 T_LI，通过圆周运动加速度与静止重力对齐细化 yaw。
+        rotation_calib_mode: "fixed_rp"           # 旋转标定模式
+        fixed_R_LI_rpy_deg: [ 0.0, 0.0, 0.0 ]         # 固定的 LiDAR 到 IMU roll/pitch/yaw 初值（单位：度）
+        yaw_initial_deg: 0.0                          # yaw 初始值（单位：度）
         # yaw_circular always uses fixed_T_LI. Set this from the measured installation.
-        estimate_T_LI: true
-        fixed_T_LI: [ 0.0, 0.0, 0.0 ]
-        online_refine_extrinsic: true
-        lock_online_roll_pitch: false
-        lock_online_translation: false
+        # 中文：yaw_circular 总是使用 fixed_T_LI，应填写实测安装外参。
+        estimate_T_LI: false                          # 是否估计 LiDAR 到 IMU 平移外参；false 表示使用 fixed_T_LI
+        fixed_T_LI: [ 0.21329, 0.0, 0.41773 ]         # 固定的 LiDAR 到 IMU 平移外参 [x, y, z]（单位：米）
+        online_refine_extrinsic: false                # 是否在初始化后继续在线优化外参
+        lock_online_roll_pitch: true                  # 在线优化阶段是否锁定 roll/pitch
+        lock_online_translation: true                 # 在线优化阶段是否锁定平移外参
         # Post-calibration yaw residual evaluation. Disabled by default and does not affect optimization.
-        enable_yaw_residual_eval: false
-        yaw_eval_range_deg: 5.0
+        # 中文：标定后的 yaw 残差评估，默认关闭；只用于评估，不影响优化。
+        enable_yaw_residual_eval: true                # 是否启用 yaw 残差评估
+        yaw_eval_range_deg: 20.0                       # yaw 残差评估搜索范围（单位：度），表示正负该角度范围
         yaw_eval_step_deg: 0.5     #它表示扫描步长，单位也是度。
 
     mapping:
-        filter_size_surf: 0.15
-        filter_size_map: 0.25
-        gyr_cov: 0.5
-        acc_cov: 0.5
-        b_acc_cov: 0.0001
-        b_gyr_cov: 0.0001
-        det_range: 60.0
+        filter_size_surf: 0.15       # 当前帧特征点体素滤波尺寸（单位：米）
+        filter_size_map: 0.25        # 局部地图体素滤波尺寸（单位：米）
+        gyr_cov: 0.5                 # 陀螺仪测量噪声协方差
+        acc_cov: 0.5                 # 加速度计测量噪声协方差
+        b_acc_cov: 0.0001            # 加速度计零偏随机游走协方差
+        b_gyr_cov: 0.0001            # 陀螺仪零偏随机游走协方差
+        det_range: 60.0              # 建图/匹配使用的最大探测距离（单位：米）
 
     publish:
-        path_en:  true
+        path_en:  true               # 是否发布轨迹 Path
         scan_publish_en:  true       # false: close all the point cloud output
+                                      # 中文：是否发布点云；false 表示关闭所有点云输出
         dense_publish_en: false       # false: low down the points number in a global-frame point clouds scan.
+                                      # 中文：是否发布稠密世界坐标系点云；false 表示减少发布点数
         scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
+                                      # 中文：是否发布 IMU body 坐标系下的点云
 
     pcd_save:
-        pcd_save_en: false
-        interval: -1
+        pcd_save_en: false           # 是否保存 PCD 点云文件
+        interval: -1                 # PCD 保存间隔；-1 表示不按间隔保存
 
 # filter_size_surf (meter): It is recommended that filter_size_surf = 0.05-0.25 for indoor scenes, filter_size_surf = 0.5 for outdoor scenes.
+# 中文：filter_size_surf（单位：米）室内场景建议 0.05-0.25，室外场景建议 0.5。
 # filter_size_map (meter): It is recommended that filter_size_map = 0.15-0.35 for indoor scenes, filter_size_map = 0.5 for outdoor scenes.
+# 中文：filter_size_map（单位：米）室内场景建议 0.15-0.35，室外场景建议 0.5。
 # If this warning still exists, try to increase these two parameters.
+# 中文：如果仍有地图/匹配相关告警，可以尝试适当增大这两个滤波尺寸。

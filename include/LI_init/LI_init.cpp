@@ -390,6 +390,12 @@ void LI_Init::xcorr_temporal_init(const double &odom_freq) {
     }
 
     time_lag_1 = lag_IMU_wtr_Lidar / odom_freq;
+    if (std::abs(time_lag_1) > 0.2) {
+        cout << "[WARN] Cross-correlation time lag is unreasonable: " << time_lag_1
+             << " s. Reset to 0 for stability." << endl;
+        time_lag_1 = 0.0;
+        lag_IMU_wtr_Lidar = 0;
+    }
     cout << "Max Cross-correlation: IMU lag wtr Lidar : " << -lag_IMU_wtr_Lidar << endl;
 }
 
@@ -409,10 +415,17 @@ void LI_Init::IMU_time_compensate(const double &lag_time, const bool &is_discard
         it_IMU_state->timeStamp = it_IMU_state->timeStamp - lag_time;
     }
 
-    while (Lidar_state_group.front().timeStamp < IMU_state_group.front().timeStamp)
+    while (!Lidar_state_group.empty() && !IMU_state_group.empty() &&
+           Lidar_state_group.front().timeStamp < IMU_state_group.front().timeStamp)
         Lidar_state_group.pop_front();
-    while (Lidar_state_group.front().timeStamp > IMU_state_group[1].timeStamp)
+    while (!Lidar_state_group.empty() && IMU_state_group.size() > 1 &&
+           Lidar_state_group.front().timeStamp > IMU_state_group[1].timeStamp)
         IMU_state_group.pop_front();
+    if (Lidar_state_group.empty() || IMU_state_group.size() < 2) {
+        cout << "[WARN] IMU/LiDAR sequence alignment failed after time compensation. "
+             << "Check timestamps and time lag estimation." << endl;
+        return;
+    }
 
     //Align the size of two sequences
     while (IMU_state_group.size() > Lidar_state_group.size())
@@ -563,6 +576,9 @@ void LI_Init::solve_Rot_bias_gyro(double &timediff_imu_wrt_lidar) {
 
     problem_ang_vel.AddParameterBlock(R_LI_quat, 4, quatParam);
     problem_ang_vel.AddParameterBlock(bias_g, 3);
+    problem_ang_vel.AddParameterBlock(&time_lag2, 1);
+    problem_ang_vel.SetParameterLowerBound(&time_lag2, 0, -0.2);
+    problem_ang_vel.SetParameterUpperBound(&time_lag2, 0, 0.2);
 
     for (int i = 0; i < IMU_state_group.size(); i++) {
         double deltaT = Lidar_state_group[i].timeStamp - IMU_state_group[i].timeStamp;
@@ -580,6 +596,11 @@ void LI_Init::solve_Rot_bias_gyro(double &timediff_imu_wrt_lidar) {
     ceres::Solver::Options options_quat;
     ceres::Solver::Summary summary_quat;
     ceres::Solve(options_quat, &problem_ang_vel, &summary_quat);
+    if (std::abs(time_lag2) > 0.2) {
+        cout << "[WARN] Estimated second-stage time lag is unreasonable: " << time_lag2
+             << " s. Reset to 0 for stability." << endl;
+        time_lag2 = 0.0;
+    }
 
     Eigen::Quaterniond q_LI(R_LI_quat[0], R_LI_quat[1], R_LI_quat[2], R_LI_quat[3]);
     Rot_Lidar_wrt_IMU = q_LI.matrix();
@@ -631,6 +652,9 @@ void LI_Init::solve_Rot_bias_gyro_fixed_rp(double &timediff_imu_wrt_lidar) {
     ceres::Problem problem_ang_vel;
     problem_ang_vel.AddParameterBlock(yaw, 1);
     problem_ang_vel.AddParameterBlock(bias_g, 3);
+    problem_ang_vel.AddParameterBlock(&time_lag2, 1);
+    problem_ang_vel.SetParameterLowerBound(&time_lag2, 0, -0.2);
+    problem_ang_vel.SetParameterUpperBound(&time_lag2, 0, 0.2);
 
     for (int i = 0; i < IMU_state_group.size(); i++) {
         double deltaT = Lidar_state_group[i].timeStamp - IMU_state_group[i].timeStamp;
@@ -649,6 +673,11 @@ void LI_Init::solve_Rot_bias_gyro_fixed_rp(double &timediff_imu_wrt_lidar) {
     ceres::Solver::Options options_quat;
     ceres::Solver::Summary summary_quat;
     ceres::Solve(options_quat, &problem_ang_vel, &summary_quat);
+    if (std::abs(time_lag2) > 0.2) {
+        cout << "[WARN] Estimated second-stage time lag is unreasonable: " << time_lag2
+             << " s. Reset to 0 for stability." << endl;
+        time_lag2 = 0.0;
+    }
 
     Rot_Lidar_wrt_IMU = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), yaw[0]);
     gyro_bias = V3D(bias_g[0], bias_g[1], bias_g[2]);
@@ -675,47 +704,58 @@ void LI_Init::solve_Yaw_circular_accel() {
              << "Set the measured LiDAR-to-IMU translation if sensors are not colocated." << endl;
     }
 
-    M3D Rot_Init = Eye3d;
+    V3D gravity_dir_l0 = STD_GRAV.normalized();
+    V3D static_acc_ref = STD_GRAV;
     if (static_imu_valid) {
-        V3D gravity_l0_guess = Lidar_state_group.front().rot_end *
-                               Rot_Lidar_wrt_IMU.transpose() *
-                               static_acc_mean.normalized() * (-G_m_s2);
-        V3D from = STD_GRAV.normalized();
-        V3D to = gravity_l0_guess.normalized();
-        V3D v = from.cross(to);
-        double c = std::max(-1.0, std::min(1.0, from.dot(to)));
-        if (v.norm() > 1e-6 && c > -0.999) {
-            M3D vx;
-            vx << SKEW_SYM_MATRX(v);
-            Rot_Init = Eye3d + vx + vx * vx * ((1.0 - c) / v.squaredNorm());
-        }
+        static_acc_ref = static_acc_mean.normalized() * G_m_s2;
+        gravity_dir_l0 = -(Lidar_state_group.front().rot_end *
+                           Rot_Lidar_wrt_IMU.transpose() *
+                           static_acc_ref.normalized()).normalized();
+    } else {
+        cout << "[WARN] yaw_circular planar mode has no reliable static IMU gravity. "
+             << "Using LiDAR initial z axis as the horizontal-plane normal." << endl;
     }
 
-    Eigen::Quaterniond quat(Rot_Init);
-    double R_GL0_quat[4] = {quat.w(), quat.x(), quat.y(), quat.z()};
-    double bias_aL[3] = {0, 0, 0};
+    V3D horizontal_axis_1 = V3D(1.0, 0.0, 0.0);
+    horizontal_axis_1 -= gravity_dir_l0 * horizontal_axis_1.dot(gravity_dir_l0);
+    if (horizontal_axis_1.norm() < 1e-6) {
+        horizontal_axis_1 = V3D(0.0, 1.0, 0.0);
+        horizontal_axis_1 -= gravity_dir_l0 * horizontal_axis_1.dot(gravity_dir_l0);
+    }
+    horizontal_axis_1.normalize();
+    V3D horizontal_axis_2 = gravity_dir_l0.cross(horizontal_axis_1);
+    horizontal_axis_2.normalize();
 
-    ceres::LocalParameterization *quatParam = new ceres::QuaternionParameterization();
     ceres::Problem problem_acc;
     problem_acc.AddParameterBlock(yaw, 1);
-    problem_acc.AddParameterBlock(R_GL0_quat, 4, quatParam);
-    problem_acc.AddParameterBlock(bias_aL, 3);
 
+    double yaw_jacobian_energy = 0.0;
+    double horizontal_acc_energy = 0.0;
+    double last_yaw = yaw[0];
+    const double eps_yaw = deg2rad(0.1);
     for (size_t i = 0; i < IMU_state_group.size(); i++) {
-        problem_acc.AddResidualBlock(Circular_Accel_Yaw_Cost::Create(Lidar_state_group[i],
-                                                                     IMU_state_group[i].linear_acc,
-                                                                     fixed_R_LI_rpy(0),
-                                                                     fixed_R_LI_rpy(1),
-                                                                     fixed_T_LI_config),
-                                     new ceres::HuberLoss(0.5),
-                                     yaw,
-                                     R_GL0_quat,
-                                     bias_aL);
-    }
+        V3D imu_dynamic_acc = IMU_state_group[i].linear_acc - static_acc_ref;
+        horizontal_acc_energy += std::pow(horizontal_axis_1.dot(Lidar_state_group[i].linear_acc), 2) +
+                                 std::pow(horizontal_axis_2.dot(Lidar_state_group[i].linear_acc), 2);
 
-    for (int index = 0; index < 3; ++index) {
-        problem_acc.SetParameterUpperBound(bias_aL, index, 0.5);
-        problem_acc.SetParameterLowerBound(bias_aL, index, -0.5);
+        M3D R_plus = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), last_yaw + eps_yaw);
+        M3D R_minus = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), last_yaw - eps_yaw);
+        V3D acc_plus = Lidar_state_group[i].rot_end * R_plus.transpose() * imu_dynamic_acc;
+        V3D acc_minus = Lidar_state_group[i].rot_end * R_minus.transpose() * imu_dynamic_acc;
+        V3D dacc_dyaw = (acc_plus - acc_minus) / (2.0 * eps_yaw);
+        yaw_jacobian_energy += std::pow(horizontal_axis_1.dot(dacc_dyaw), 2) +
+                               std::pow(horizontal_axis_2.dot(dacc_dyaw), 2);
+
+        problem_acc.AddResidualBlock(Planar_Yaw_Accel_Cost::Create(Lidar_state_group[i],
+                                                                   IMU_state_group[i].linear_acc,
+                                                                   static_acc_ref,
+                                                                   fixed_R_LI_rpy(0),
+                                                                   fixed_R_LI_rpy(1),
+                                                                   fixed_T_LI_config,
+                                                                   horizontal_axis_1,
+                                                                   horizontal_axis_2),
+                                     new ceres::HuberLoss(0.5),
+                                     yaw);
     }
 
     ceres::Solver::Options options_acc;
@@ -724,17 +764,21 @@ void LI_Init::solve_Yaw_circular_accel() {
     ceres::Solve(options_acc, &problem_acc, &summary_acc);
 
     Rot_Lidar_wrt_IMU = RPYtoRot(fixed_R_LI_rpy(0), fixed_R_LI_rpy(1), yaw[0]);
-    Eigen::Quaterniond q_GL0(R_GL0_quat[0], R_GL0_quat[1], R_GL0_quat[2], R_GL0_quat[3]);
-    Rot_Grav_wrt_Init_Lidar = q_GL0.matrix();
-    Grav_L0 = Rot_Grav_wrt_Init_Lidar * STD_GRAV;
-
-    V3D bias_a_Lidar(bias_aL[0], bias_aL[1], bias_aL[2]);
-    acc_bias = Rot_Lidar_wrt_IMU * bias_a_Lidar;
+    Grav_L0 = gravity_dir_l0 * G_m_s2;
+    acc_bias = Zero3d;
     Trans_Lidar_wrt_IMU = fixed_T_LI_config;
 
     cout << "[Initialization] yaw_circular fixed T_LI: " << fixed_T_LI_config.transpose() << endl;
-    cout << "[Initialization] yaw_circular accel refinement yaw(deg): "
+    cout << "[Initialization] yaw_circular planar yaw(deg): "
          << RotMtoEuler(Rot_Lidar_wrt_IMU)(2) * 57.3 << endl;
+    cout << "[Initialization] yaw_circular horizontal acc rms: "
+         << std::sqrt(horizontal_acc_energy / std::max<size_t>(1, IMU_state_group.size())) << " m/s^2" << endl;
+    cout << "[Initialization] yaw_circular yaw observability rms: "
+         << std::sqrt(yaw_jacobian_energy / std::max<size_t>(1, IMU_state_group.size())) << " m/s^2/rad" << endl;
+    if (yaw_jacobian_energy < 1e-6 || horizontal_acc_energy < 1e-4) {
+        cout << "[WARN] yaw_circular planar yaw is weakly observable in this bag. "
+             << "The result may stay close to yaw_initial or be noise-dominated." << endl;
+    }
 }
 
 void LI_Init::solve_trans_biasacc_grav() {
@@ -976,10 +1020,16 @@ void LI_Init::LI_Initialization(int &orig_odom_freq, int &cut_frame_num, double 
     if (rotation_calib_mode == "fixed_rp" || rotation_calib_mode == "yaw_circular") {
         estimate_static_imu_state(move_start_time);
     }
+
+    cout << "[DEBUG] 截断前 Lidar 数量: " << Lidar_state_group.size() << endl;
     downsample_interpolate_IMU(move_start_time);
+    cout << "[DEBUG] 保留3秒后 Lidar 数量: " << Lidar_state_group.size() << " (理论上应为 30 + 极短的动态帧)" << endl;
+
     fout_before_filter();
     IMU_time_compensate(0.0, true);
 
+    cout << "[DEBUG] pop掉头10帧后 Lidar 数量: " << Lidar_state_group.size() << endl;
+    cout << "[DEBUG] 准备进入 zero_phase_filt，如果上面数量 < 60 必将闪退！" << endl;
 
     deque<CalibState> IMU_after_zero_phase;
     deque<CalibState> Lidar_after_zero_phase;

@@ -310,6 +310,65 @@ struct Circular_Accel_Yaw_Cost {
     V3D fixed_T_LI;
 };
 
+struct Planar_Yaw_Accel_Cost {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+    Planar_Yaw_Accel_Cost(CalibState LidarState_, V3D IMU_linear_acc_, V3D static_acc_mean_,
+                          double fixed_roll_, double fixed_pitch_, V3D fixed_T_LI_,
+                          V3D horizontal_axis_1_, V3D horizontal_axis_2_) :
+            LidarState(LidarState_), IMU_linear_acc(IMU_linear_acc_), static_acc_mean(static_acc_mean_),
+            fixed_roll(fixed_roll_), fixed_pitch(fixed_pitch_), fixed_T_LI(fixed_T_LI_),
+            horizontal_axis_1(horizontal_axis_1_), horizontal_axis_2(horizontal_axis_2_) {}
+
+    template<typename T>
+    bool operator()(const T *yaw, T *residual) const {
+        Eigen::Matrix<T, 3, 3> R_L0L = LidarState.rot_end.cast<T>();
+        Eigen::Matrix<T, 3, 1> imu_dynamic_acc =
+                (IMU_linear_acc - static_acc_mean).cast<T>();
+        Eigen::Matrix<T, 3, 1> lidar_linear_acc = LidarState.linear_acc.cast<T>();
+        Eigen::Matrix<T, 3, 1> T_LI_T = fixed_T_LI.cast<T>();
+        Eigen::Matrix<T, 3, 1> axis_1 = horizontal_axis_1.cast<T>();
+        Eigen::Matrix<T, 3, 1> axis_2 = horizontal_axis_2.cast<T>();
+
+        Eigen::Matrix<T, 3, 3> R_LI = RPYtoRot(T(fixed_roll), T(fixed_pitch), yaw[0]);
+        Eigen::Matrix<T, 3, 1> T_IL = -R_LI.transpose() * T_LI_T;
+
+        M3D Lidar_omg_SKEW, Lidar_angacc_SKEW;
+        Lidar_omg_SKEW << SKEW_SYM_MATRX(LidarState.ang_vel);
+        Lidar_angacc_SKEW << SKEW_SYM_MATRX(LidarState.ang_acc);
+        M3D Jacob_trans = Lidar_omg_SKEW * Lidar_omg_SKEW + Lidar_angacc_SKEW;
+        Eigen::Matrix<T, 3, 3> Jacob_trans_T = Jacob_trans.cast<T>();
+
+        Eigen::Matrix<T, 3, 1> resi =
+                R_L0L * R_LI.transpose() * imu_dynamic_acc
+                - lidar_linear_acc
+                - R_L0L * Jacob_trans_T * T_IL;
+
+        residual[0] = axis_1.dot(resi);
+        residual[1] = axis_2.dot(resi);
+        return true;
+    }
+
+    static ceres::CostFunction *Create(const CalibState LidarState_, const V3D IMU_linear_acc_,
+                                       const V3D static_acc_mean_, const double fixed_roll_,
+                                       const double fixed_pitch_, const V3D fixed_T_LI_,
+                                       const V3D horizontal_axis_1_, const V3D horizontal_axis_2_) {
+        return (new ceres::AutoDiffCostFunction<Planar_Yaw_Accel_Cost, 2, 1>(
+                new Planar_Yaw_Accel_Cost(LidarState_, IMU_linear_acc_, static_acc_mean_,
+                                          fixed_roll_, fixed_pitch_, fixed_T_LI_,
+                                          horizontal_axis_1_, horizontal_axis_2_)));
+    }
+
+    CalibState LidarState;
+    V3D IMU_linear_acc;
+    V3D static_acc_mean;
+    double fixed_roll;
+    double fixed_pitch;
+    V3D fixed_T_LI;
+    V3D horizontal_axis_1;
+    V3D horizontal_axis_2;
+};
+
 struct Linear_acc_Cost {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 

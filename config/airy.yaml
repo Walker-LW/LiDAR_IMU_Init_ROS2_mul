@@ -1,8 +1,8 @@
 laser_mapping:
   ros__parameters:
     common:
-        lid_topic:  "/rslidar_points"
-        imu_topic:  "/rslidar_imu_data"
+        lid_topic:  "/top/rslidar_points"
+        imu_topic:  "/imu/data"
 
     preprocess:
         lidar_type: 7                # Robosense LiDAR
@@ -11,13 +11,30 @@ laser_mapping:
         feature_extract_en: false
 
     initialization:
-        cut_frame_num: 3 # must be positive integer
+        cut_frame_num: 1 # must be positive integer
         orig_odom_freq: 10
-        mean_acc_norm: 1.0
+        mean_acc_norm: 9.805
         online_refine_time: 20.0
         data_accum_length: 500.0
         Rot_LI_cov: [ 0.00005, 0.00005, 0.00005 ]
         Trans_LI_cov: [ 0.0001, 0.0001, 0.0001 ]
+        # full: original LI-Init; fixed_rp: estimate yaw with fixed LiDAR-to-IMU roll/pitch.
+        # yaw_circular: fixed roll/pitch and fixed T_LI, refine yaw using circular-motion acceleration and static gravity alignment.
+        rotation_calib_mode: "yaw_circular"
+        # Fill these from the measured installation or a bag-based static/gravity check.
+        # Do not reuse the built-in-IMU values for an external IMU unless the axes match.
+        fixed_R_LI_rpy_deg: [ 0.0, 0.0, 0.0 ]
+        yaw_initial_deg: 0.0
+        # yaw_circular uses fixed_T_LI. Set this from the measured LiDAR-to-IMU translation.
+        estimate_T_LI: false
+        fixed_T_LI: [ 0.21329, 0.0, 0.41773 ]
+        online_refine_extrinsic: false
+        lock_online_roll_pitch: true
+        lock_online_translation: true
+        # Post-calibration yaw residual evaluation. Disabled by default and does not affect optimization.
+        enable_yaw_residual_eval: true
+        yaw_eval_range_deg: 20.0
+        yaw_eval_step_deg: 0.5
 
     mapping:
         filter_size_surf: 0.15
